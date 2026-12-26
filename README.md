@@ -233,7 +233,12 @@ Process("my-program")
     .ensureOk;
 ```
 
-Note, that by default only UID and GID are changed: the environment of the process
+The process also gets the supplementary groups of that user, and not the groups of the caller.
+The current process itself is not changed, thus it is safe to start processes from several
+threads. If the user cannot be changed (usually this requires root), then `execute`, `spawn` and
+`pipe` throw `ProcessException`, and `execv` throws `ErrnoException`.
+
+Note, that by default the environment is not changed: the environment of the process
 still describes the caller, thus `HOME`, `USER` and `LOGNAME` are inherited as is.
 This matches what other process libraries do, but when privileges are dropped to a
 service user it usually means that everything writing to the home directory will try

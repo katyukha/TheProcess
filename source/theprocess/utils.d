@@ -201,6 +201,39 @@ version(Posix) unittest {
 }
 
 
+/** Look up a system user by UID.
+  *
+  * Returns:
+  *     Nullable!SystemUser — null if no such user exists.
+  **/
+version(Posix) package(theprocess) @trusted Nullable!SystemUser findUserByUid(in uid_t uid) {
+    import core.sys.posix.pwd: getpwuid_r, passwd;
+    import std.string: fromStringz;
+    import core.stdc.errno: ENOENT, ESRCH, EBADF, EPERM;
+    import core.stdc.string: strerror;
+
+    passwd pwd;
+    passwd* result;
+    char[] buf = new char[16384];
+
+    int s = getpwuid_r(uid, &pwd, &buf[0], buf.length, &result);
+    if (s != 0 && s != ENOENT && s != ESRCH && s != EBADF && s != EPERM)
+        throw new Exception(
+            "Got error on attempt to get user with UID %s: %s"
+            .format(uid, strerror(s).fromStringz));
+    if (result is null)
+        return Nullable!SystemUser.init;
+
+    return SystemUser(
+        pwd.pw_name.fromStringz.idup,
+        pwd.pw_uid,
+        pwd.pw_gid,
+        pwd.pw_dir.fromStringz.idup,
+        pwd.pw_shell.fromStringz.idup,
+    ).nullable;
+}
+
+
 /** Return the SystemUser entry for the current effective user.
   *
   * Returns:
@@ -209,31 +242,12 @@ version(Posix) unittest {
   *     Exception if the entry cannot be found or an error occurs.
   **/
 version(Posix) @trusted SystemUser getCurrentUser() {
-    import core.sys.posix.pwd: getpwuid_r, passwd;
     import core.sys.posix.unistd: geteuid;
-    import std.string: fromStringz;
-    import core.stdc.string: strerror;
 
-    passwd pwd;
-    passwd* result;
-    size_t bufsize = 16384;
-    char[] buf = new char[bufsize];
-
-    int s = getpwuid_r(geteuid(), &pwd, &buf[0], bufsize, &result);
-    if (s != 0)
-        throw new Exception(
-            "Got error on attempt to get current user: %s"
-            .format(strerror(s).fromStringz));
-    if (result is null)
+    auto user = findUserByUid(geteuid());
+    if (user.isNull)
         throw new Exception("Current user not found in password database");
-
-    return SystemUser(
-        pwd.pw_name.fromStringz.idup,
-        pwd.pw_uid,
-        pwd.pw_gid,
-        pwd.pw_dir.fromStringz.idup,
-        pwd.pw_shell.fromStringz.idup,
-    );
+    return user.get;
 }
 
 

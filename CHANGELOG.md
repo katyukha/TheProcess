@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Security
+
+- A process started as another user (`withUser`, `withUID`, `withGID`) no longer keeps
+  supplementary groups of the caller, usually root. It gets the groups of the target user, or
+  only the target group if there is no such user, or if only the group is changed.
+  Note that `withUID` alone does not change the GID, thus the process still runs with the
+  current group: use `withGID` too, or `withUser`.
+  The same applies to `execv`.
+
+### Changed
+
+- The user is changed only in the started process. Previously, the real UID and GID of the
+  current process were changed for a while too, which affected all its threads.
+- If the user cannot be changed, then `execute`, `spawn` and `pipe` throw `ProcessException`
+  instead of `ErrnoException`.
+
+### Fixed
+
+- `preExecFunction` and `preExecDelegate` of the config passed to `setConfig` / `withConfig`
+  are not ignored anymore. They are called before the change of the user.
+
 ### Added
 
 - `Process.execute` got overloads that accept `timeout` (Posix only). A process that does not
