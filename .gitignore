@@ -17,3 +17,6 @@ theprocess-test-*
 *.sw[npo]
 /build
 /dub.selections.json
+/subPackages/vibe/build
+/subPackages/vibe/dub.selections.json
+/subPackages/vibe/theprocess-vibe-test-*

@@ -29,5 +29,9 @@ jobs:
       - name: Run tests
         run: dub test -b unittest-cov
 
+      - name: Run tests (vibe)
+        if: runner.os != 'Windows'
+        run: dub test :vibe
+
       - name: Upload coverage to codecov
         uses: codecov/codecov-action@v7

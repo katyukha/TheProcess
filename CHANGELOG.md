@@ -10,6 +10,8 @@
 - `Process.execute` accepts a wait strategy (Posix only), that defines how to wait for the
   process. This allows to integrate it with event loops, for example to not block other fibers.
   See `isWaitStrategy` and the default `PollWaitStrategy`.
+- Subpackage `theprocess:vibe` with `VibeWaitStrategy`, that allows to execute processes in
+  vibe.d applications without blocking other fibers (Posix only).
 
 ---
 

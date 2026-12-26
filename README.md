@@ -93,9 +93,10 @@ try {
 }
 ```
 
-By default `execute` blocks the current thread. To wait in a different way (for example, to let
-other fibers run), pass a wait strategy: `.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
+By default `execute` blocks the current thread. To wait in a different way, pass a wait strategy:
+`.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
 See the documentation of `isWaitStrategy` for the methods it has to provide.
+A strategy for vibe.d is provided by the `theprocess:vibe` subpackage, see below.
 
 Just few real examples from projects that use this lib:
 
@@ -152,6 +153,25 @@ auto pid = runner.spawn();
 if (!detach)
     std.process.wait(pid);
 ```
+
+
+## Usage with vibe.d (Posix)
+
+Add the `theprocess:vibe` subpackage to dependencies, and pass `VibeWaitStrategy` to `execute`
+to let other fibers run while the current one waits for the process:
+
+```d
+import core.time: seconds;
+import theprocess;
+import theprocess.vibe;
+
+auto result = Process("my-program")
+    .execute(ws: VibeWaitStrategy(), timeout: 30.seconds)  // timeout is optional
+    .ensureOk;
+```
+
+If the task is interrupted while it waits, the process is killed.
+Only `execute` is supported: `wait` on the result of `spawn` or `pipe` blocks the thread.
 
 
 ## Keeping secrets out of logs
