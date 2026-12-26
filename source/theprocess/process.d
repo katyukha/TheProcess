@@ -13,12 +13,17 @@ private import std.format: format;
 
 version(Posix) {
     private import core.sys.posix.unistd;
+    private import core.time: Duration, MonoTime;
 }
 
 private import thepath;
 
 private import theprocess.utils;
 private import theprocess.exception: ProcessException;
+version(Posix) {
+    private import theprocess.exception: ProcessTimeoutException;
+    private import theprocess.wait_strategy: isWaitStrategy, PollWaitStrategy;
+}
 
 
 /** Replace every occurrence of the masked values in the text by `***`.
@@ -898,6 +903,122 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             _program, _args.idup, _masked.idup, res.status, res.output);
     }
 
+    /** Execute the configured process and capture output,
+      * but kill the process if it does not complete in time.
+      *
+      * Only the process itself is killed (via SIGKILL), the processes started
+      * by it are not.
+      *
+      * Available only on Posix.
+      *
+      * Params:
+      *     timeout = max time to wait for the process to complete.
+      *     max_output = max size of output to capture.
+      *     ws = defines how to wait for the process,
+      *         see $(REF isWaitStrategy, theprocess, wait_strategy).
+      *         By default, the current thread is blocked.
+      *
+      * Returns:
+      *     ProcessResult instance that contains output and exit-code
+      *     of program
+      *
+      * Throws:
+      *     $(REF ProcessTimeoutException, theprocess, exception) if process
+      *     did not complete in time.
+      *
+      * Examples:
+      * ---
+      * auto result = Process("my-program").execute(timeout: 30.seconds);
+      * ---
+      **/
+    version(Posix) auto execute(
+            in Duration timeout,
+            in size_t max_output=size_t.max) {
+        return execute(PollWaitStrategy(), timeout, max_output);
+    }
+
+    /// ditto
+    version(Posix) auto execute(WS)(
+            WS ws,
+            in Duration timeout=Duration.max,
+            in size_t max_output=size_t.max) if (isWaitStrategy!WS) {
+        import core.time: msecs;
+        import std.algorithm.comparison: min;
+        import std.array: appender;
+
+        immutable start = MonoTime.currTime;
+        auto output = appender!string;
+
+        // `pipe` restores uid/gid of the current process before it returns,
+        // thus code that runs while the strategy waits is not affected.
+        auto pipes = this.pipe(
+            _config.flags & std.process.Config.Flags.stderrPassThrough ?
+                Redirect.stdout : Redirect.stdout | Redirect.stderrToStdout);
+
+        bool completed = false;
+        scope(exit) if (!completed) killAndReap(pipes.pid);
+
+        Duration ensureTimeLeft() {
+            immutable left = timeout - (MonoTime.currTime - start);
+            if (left <= Duration.zero)
+                throw new ProcessTimeoutException(
+                    maskValues(
+                        "Program %s with args %s did not complete in %s and was killed.\nOutput: %s".format(
+                            _program, _args, timeout, output[]),
+                        _masked),
+                    output[]);
+            return left;
+        }
+
+        // The output over the limit is still read, otherwise the process
+        // could block on write to the full pipe.
+        auto buffer = new ubyte[](64 * 1024);
+        while (true) {
+            if (!ws.waitReadable(pipes.stdout.fileno, ensureTimeLeft()))
+                continue;
+            const chunk = readChunk(pipes.stdout.fileno, buffer);
+            if (chunk.length == 0)
+                break;
+            output.put(cast(const(char)[]) chunk[0 .. min($, max_output - output[].length)]);
+        }
+
+        // Closed output does not mean that process has exited.
+        auto pause = 1.msecs;
+        auto res = tryWait(pipes.pid);
+        while (!res.terminated) {
+            ws.sleep(min(pause, ensureTimeLeft()));
+            pause = min(pause * 2, 16.msecs);
+            res = tryWait(pipes.pid);
+        }
+        completed = true;
+
+        return ProcessResult(
+            _program, _args.idup, _masked.idup, res.status, output[]);
+    }
+
+    /// Read available data from fd. Returns empty slice on end of file.
+    version(Posix) private static ubyte[] readChunk(
+            in int fd, return scope ubyte[] buffer) @trusted {
+        import core.stdc.errno: errno, EINTR;
+
+        while (true) {
+            immutable size = core.sys.posix.unistd.read(
+                fd, buffer.ptr, buffer.length);
+            if (size >= 0)
+                return buffer[0 .. size];
+            errnoEnforce(
+                errno == EINTR, "Cannot read the output of the process");
+        }
+    }
+
+    /// Kill the process and wait for it, to not leave a zombie.
+    version(Posix) private static void killAndReap(Pid pid) @trusted {
+        import core.sys.posix.signal: SIGKILL;
+
+        std.process.kill(pid, SIGKILL);
+        std.process.wait(pid);
+    }
+
     /// Spawn process
     auto spawn(File stdin=std.stdio.stdin,
                File stdout=std.stdio.stdout,
@@ -1297,4 +1418,101 @@ version(Posix) @safe unittest {
     // Custom message: the attached output is masked
     result.ensureOk("Error message", true, 42).shouldThrowWithMessage!ProcessException(
         "Error message\nOutput: Test out: ***, ***");
+}
+
+
+/// Test execution with timeout, when process completes in time
+version(Posix) @safe unittest {
+    import core.time: seconds;
+
+    import unit_threaded.assertions;
+
+    // Both stdout and stderr are captured
+    auto result = Process("sh")
+        .withArgs("-c", "echo out; echo err >&2; exit 3")
+        .execute(timeout: 30.seconds);
+    result.status.should == 3;
+    result.output.should == "out\nerr\n";
+
+    // Output over the limit is dropped, and does not block the process
+    auto limited = Process("sh")
+        .withArgs("-c", "echo start; head -c 1000000 /dev/zero; exit 4")
+        .execute(timeout: 30.seconds, max_output: 5);
+    limited.status.should == 4;
+    limited.output.should == "start";
+
+    // Process that closes its output keeps running
+    auto silent = Process("sh")
+        .withArgs("-c", "exec >&- 2>&-; sleep 0.1; exit 5")
+        .execute(PollWaitStrategy());
+    silent.status.should == 5;
+}
+
+
+/// Test that process is killed on timeout
+version(Posix) @safe unittest {
+    import core.time: msecs, seconds;
+    import std.algorithm.searching: canFind;
+    import std.conv: to;
+    import std.string: split;
+
+    import unit_threaded.assertions;
+
+    auto runToTimeout(in string script, in size_t max_output=size_t.max) {
+        immutable start = MonoTime.currTime;
+        auto error = collectException!ProcessTimeoutException(
+            Process("sh")
+                .withArgs("-c", script)
+                .withMasked("s3cret")
+                .execute(timeout: 300.msecs, max_output: max_output));
+        (error !is null).shouldBeTrue;
+        (MonoTime.currTime - start < 5.seconds).shouldBeTrue;
+        return error;
+    }
+
+    // Background process keeps the output open after the main one is killed
+    auto error = runToTimeout("sleep 10 & echo $$ s3cret; wait");
+    immutable pid = error.output.split[0];
+    error.output.should == pid ~ " s3cret\n";
+    error.msg.canFind("Output: " ~ pid ~ " ***").shouldBeTrue;
+    error.msg.canFind("s3cret").shouldBeFalse;
+    isProcessRunning(pid.to!int).shouldBeFalse;
+
+    // Process that never stops writing
+    runToTimeout("exec yes", 4).output.should == "y\ny\n";
+
+    // Process that closed its output
+    runToTimeout("exec >&- 2>&-; exec sleep 10");
+}
+
+
+/// Test that process is killed when wait strategy throws
+version(Posix) @safe unittest {
+    import core.time: seconds;
+    import std.conv: to;
+    import std.string: strip;
+
+    import unit_threaded.assertions;
+
+    static struct InterruptedStrategy {
+        int* calls;
+
+        bool waitReadable(int fd, Duration timeout) @safe {
+            if (++*calls > 1)
+                throw new Exception("interrupted");
+            return PollWaitStrategy().waitReadable(fd, timeout);
+        }
+        void sleep(Duration duration) @safe {}
+    }
+
+    auto temp_root = createTempPath();
+    scope(exit) temp_root.remove();
+    auto pid_path = temp_root.join("pid");
+
+    auto calls = new int;
+    Process("sh")
+        .withArgs("-c", `echo $$ > "$0"; echo ready; exec sleep 10`, pid_path.toString)
+        .execute(InterruptedStrategy(calls), 30.seconds)
+        .shouldThrowWithMessage!Exception("interrupted");
+    isProcessRunning(pid_path.readFileText.strip.to!int).shouldBeFalse;
 }

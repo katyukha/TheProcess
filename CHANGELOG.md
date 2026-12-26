@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Process.execute` got overloads that accept `timeout` (Posix only). A process that does not
+  complete in time is killed, and `ProcessTimeoutException` (a `ProcessException`) with the
+  output collected so far is thrown.
+- `Process.execute` accepts a wait strategy (Posix only), that defines how to wait for the
+  process. This allows to integrate it with event loops, for example to not block other fibers.
+  See `isWaitStrategy` and the default `PollWaitStrategy`.
+
+---
+
 ## Release v0.1.3
 
 ### Added

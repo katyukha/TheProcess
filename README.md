@@ -77,6 +77,26 @@ auto exit_code = pid.wait();
 writefln("Process completed. Exit-code: %s", exit_code);
 ```
 
+Limit the time of execution (Posix only)
+
+```d
+import core.time: seconds;
+
+try {
+    auto result = Process("my-program")
+        .execute(timeout: 30.seconds)
+        .ensureOk;
+} catch (ProcessTimeoutException e) {
+    // The process was killed. Processes started by it are not killed.
+    writeln(e.msg);     // includes the collected output, with masked values replaced
+    writeln(e.output);  // the collected output as is
+}
+```
+
+By default `execute` blocks the current thread. To wait in a different way (for example, to let
+other fibers run), pass a wait strategy: `.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
+See the documentation of `isWaitStrategy` for the methods it has to provide.
+
 Just few real examples from projects that use this lib:
 
 ```d
@@ -152,7 +172,7 @@ auto result = Process("git")
 
 Masked values are replaced in `toString`, in the messages of exceptions thrown by `Process`,
 in the default message of `ensureStatus` and in the output attached to its message.
-`ProcessResult.output` itself is not masked: mask it yourself if you log it.
+`ProcessResult.output` and `ProcessTimeoutException.output` are not masked: mask them yourself if you log them.
 A message passed to `ensureStatus` explicitly is used as is.
 
 
