@@ -17,6 +17,8 @@ theprocess-test-*
 *.sw[npo]
 /build
 /dub.selections.json
+/CLAUDE.md
+/ROADMAP.md
 /subPackages/vibe/build
 /subPackages/vibe/dub.selections.json
 /subPackages/vibe/theprocess-vibe-test-*
