@@ -93,6 +93,11 @@ try {
 }
 ```
 
+By default `execute` blocks the current thread. To wait in a different way, pass a wait strategy:
+`.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
+See the documentation of `isWaitStrategy` for the methods it has to provide.
+A strategy for vibe.d is provided by the `theprocess:vibe` subpackage, see below.
+
 Get data about the failed process from the exception
 
 ```d
@@ -115,11 +120,6 @@ try {
 `ensureOk!MyException`, then it gets only the message.
 If the program cannot be started, for example because it is missing, then
 `std.process.ProcessException` is thrown, which is a different type without this data.
-
-By default `execute` blocks the current thread. To wait in a different way, pass a wait strategy:
-`.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
-See the documentation of `isWaitStrategy` for the methods it has to provide.
-A strategy for vibe.d is provided by the `theprocess:vibe` subpackage, see below.
 
 Just few real examples from projects that use this lib:
 
@@ -200,7 +200,8 @@ Only `execute` is supported: `wait` on the result of `spawn` or `pipe` blocks th
 ## Keeping secrets out of logs
 
 `Process.toString` and the default message of `ensureStatus` / `ensureOk` contain the arguments
-of the process. If a password or token is passed to the process, mask it, and it will be replaced by `***` in every text this library renders:
+of the process. If a password or token is passed to the process, mask it, and it will be
+replaced by `***` in every text this library renders:
 
 ```d
 auto result = Process("git")

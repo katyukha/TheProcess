@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## Release v0.2.0
+
+### Breaking
+
+- If the user cannot be changed, then `execute`, `spawn` and `pipe` throw `ProcessException`
+  instead of `ErrnoException`.
+- `Process.toString`, and thus the messages of exceptions built on it, contains only names of
+  environment variables, without values. Use `toString(showEnvValues: true)` to include
+  the values, masked values are still replaced by `***`.
 
 ### Security
 
@@ -15,11 +23,6 @@
 
 - The user is changed only in the started process. Previously, the real UID and GID of the
   current process were changed for a while too, which affected all its threads.
-- If the user cannot be changed, then `execute`, `spawn` and `pipe` throw `ProcessException`
-  instead of `ErrnoException`.
-- `Process.toString`, and thus the messages of exceptions built on it, contains only names of
-  environment variables, without values. Use
-  `toString(showEnvValues: true)` to include the values, masked values are still replaced by `***`.
 
 ### Fixed
 
