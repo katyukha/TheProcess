@@ -17,11 +17,16 @@
   current process were changed for a while too, which affected all its threads.
 - If the user cannot be changed, then `execute`, `spawn` and `pipe` throw `ProcessException`
   instead of `ErrnoException`.
+- `Process.toString`, and thus the messages of exceptions built on it, contains only names of
+  environment variables, without values. Use
+  `toString(showEnvValues: true)` to include the values, masked values are still replaced by `***`.
 
 ### Fixed
 
 - `preExecFunction` and `preExecDelegate` of the config passed to `setConfig` / `withConfig`
   are not ignored anymore. They are called before the change of the user.
+- Masked values that contain quotes, backslashes or other characters escaped by formatting are
+  replaced in the default message of `ensureStatus` too.
 
 ### Added
 

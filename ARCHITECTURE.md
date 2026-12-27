@@ -51,6 +51,11 @@ the library. `maskValues` replaces them by `***` in `toString`, in messages of
 exceptions, in the default message of `ensureStatus` and in the output attached to it.
 The raw output (`ProcessResult.output`, `ProcessTimeoutException.output`) is not masked.
 
+`toString` contains only names of the environment variables, unless it is called
+with `showEnvValues: true`: a value that nobody registered as masked may be a secret too.
+It is a parameter, and not a setting of `Process`, so that messages of exceptions never
+contain the values.
+
 ## `ProcessResult`
 
 A `@safe immutable struct` returned by `execute`. `ensureStatus` (alias `ensureOk`) has

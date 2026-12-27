@@ -127,10 +127,14 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 
     /// ditto
     auto ref ensureStatus(E : Throwable = ProcessException)(in bool add_output, in int expected=0) const {
+        import std.algorithm.iteration: map;
+
+        // Formatting of the array escapes quotes and backslashes, and the
+        // masked value is not found after that, thus args are masked before.
         return ensureStatus!E(
             maskValues(
                 "Program %s with args %s failed! Expected exit-code %s, got %s.".format(
-                    _program, _args, expected, status),
+                    _program, _args.map!(a => maskValues(a, _masked)), expected, status),
                 _masked),
             add_output,
             expected);
@@ -279,13 +283,36 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 
     /** Return string representation of process to be started.
       *
+      * By default, only names of the configured environment variables are
+      * included, because the values often contain secrets. Thus the values never
+      * appear in the messages of exceptions, or when the process is formatted
+      * with `%s`.
+      *
       * The masked values (see $(LREF Process.setMasked)) are replaced
-      * by `***`.
+      * by `***` in any case.
+      *
+      * Params:
+      *     showEnvValues = if set to True, then values of the environment
+      *         variables are included too.
       **/
-    string toString() const {
+    string toString(in bool showEnvValues=false) const {
+        import std.algorithm.sorting: sort;
+        import std.array: array;
+
+        string env;
+        if (showEnvValues) {
+            // Formatting of the array escapes quotes and backslashes, and the
+            // masked value is not found after that, thus mask values before.
+            string[string] shown;
+            foreach(i; _env.byKeyValue)
+                shown[i.key] = maskValues(i.value, _masked);
+            env = "%s".format(shown);
+        } else {
+            env = "[%s]".format(_env.byKey.array.sort.join(", "));
+        }
         return maskValues(
             "Program: %s, args: %s, env: %s, workdir: %s".format(
-                _program, _args.join(" "), _env, _workdir),
+                _program, _args.join(" "), env, _workdir),
             _masked);
     }
 
@@ -545,6 +572,21 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         return result;
     }
 
+    /// Ensure that values of environment variables are shown only on request
+    unittest {
+        import unit_threaded.assertions;
+
+        auto p = Process("prog")
+            .withEnv(["VAR_C": "val-c", "VAR_A": "val-a", "VAR_B": "val-b"]);
+        p.toString.should ==
+            "Program: prog, args: , env: [VAR_A, VAR_B, VAR_C], workdir: ";
+        "%s".format(p).should == p.toString;
+
+        Process("prog").withEnv("MY_VAR", "42")
+            .toString(showEnvValues: true).should ==
+                `Program: prog, args: , env: ["MY_VAR":"42"], workdir: `;
+    }
+
     /// Ensure that masked values do not appear in text representation
     unittest {
         import unit_threaded.assertions;
@@ -554,7 +596,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             .withMasked("s3cret")
             .withSecretEnv("GIT_TOKEN", "t0ken");
 
-        p.toString.should ==
+        p.toString(showEnvValues: true).should ==
             `Program: git, args: clone https://user:***@host/repo, ` ~
             `env: ["GIT_TOKEN":"***"], workdir: `;
 
@@ -563,7 +605,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         p._env.should == ["GIT_TOKEN": "t0ken"];
 
         // Masks survive derivation of new process
-        (p ~ "--depth=1").toString.should ==
+        (p ~ "--depth=1").toString(showEnvValues: true).should ==
             `Program: git, args: clone https://user:***@host/repo --depth=1, ` ~
             `env: ["GIT_TOKEN":"***"], workdir: `;
 
@@ -573,6 +615,15 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             .withArgs("pass-and-more", "pass")
             .withMasked("pass", "pass-and-more")
             .toString.should == "Program: prog, args: *** ***, env: [], workdir: ";
+
+        // Values that are escaped when formatted are masked too
+        Process("prog")
+            .withSecretEnv("TOKEN", `a"b\c`)
+            .toString(showEnvValues: true).should ==
+                `Program: prog, args: , env: ["TOKEN":"***"], workdir: `;
+        ProcessResult("prog", [`a"b\c`], [`a"b\c`], 1, "")
+            .ensureOk.shouldThrow!ProcessException.msg.should ==
+                `Program prog with args ["***"] failed! Expected exit-code 0, got 1.`;
     }
 
     /** Run process with new environment
@@ -1062,9 +1113,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     process._env.should == ["MY_VAR": "42"];
     process._workdir.should == "/my/path";
     process.toString.should ==
-        "Program: %s, args: %s, env: %s, workdir: %s".format(
-            process._program, process._args.join(" "),
-            process._env, process._workdir);
+        "Program: my-program, args: --verbose --help, " ~
+        "env: [MY_VAR], workdir: /my/path";
 
     // Change some params of the process
     process.setWorkDir(Path("/some/other/path"));
@@ -1079,9 +1129,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     process._env.should == ["MY_VAR": "42", "MY_VAR_2": "72"];
     process._workdir.should == "/some/other/path";
     process.toString.should ==
-        "Program: %s, args: %s, env: %s, workdir: %s".format(
-            process._program, process._args.join(" "),
-            process._env, process._workdir);
+        "Program: my-program, args: --verbose --help arg2 arg3, " ~
+        "env: [MY_VAR, MY_VAR_2], workdir: /some/other/path";
 }
 
 /// Test simple execution of the script

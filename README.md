@@ -177,8 +177,7 @@ Only `execute` is supported: `wait` on the result of `spawn` or `pipe` blocks th
 ## Keeping secrets out of logs
 
 `Process.toString` and the default message of `ensureStatus` / `ensureOk` contain the arguments
-(and `toString` the environment) of the process. If a password or token is passed to the process,
-mask it, and it will be replaced by `***` in every text this library renders:
+of the process. If a password or token is passed to the process, mask it, and it will be replaced by `***` in every text this library renders:
 
 ```d
 auto result = Process("git")
@@ -194,6 +193,19 @@ Masked values are replaced in `toString`, in the messages of exceptions thrown b
 in the default message of `ensureStatus` and in the output attached to its message.
 `ProcessResult.output` and `ProcessTimeoutException.output` are not masked: mask them yourself if you log them.
 A message passed to `ensureStatus` explicitly is used as is.
+
+For environment variables, `toString` contains only their names: `env: [MY_TOKEN, MY_VAR]`.
+The same applies to the messages of exceptions, and to a process formatted with `%s`.
+To get the values too, for example for debugging, ask for them explicitly.
+Masked values are still replaced by `***`:
+
+```d
+auto process = Process("my-program")
+    .withEnv("MY_VAR", "42")
+    .withSecretEnv("MY_TOKEN", token);
+writeln(process.toString(showEnvValues: true));
+// The text contains: "MY_VAR":"42" and "MY_TOKEN":"***"
+```
 
 
 ## Running as a different user (Posix)
