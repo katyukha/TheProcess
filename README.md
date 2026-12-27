@@ -93,6 +93,29 @@ try {
 }
 ```
 
+Get data about the failed process from the exception
+
+```d
+try {
+    Process("my-program")
+        .withEnv("MY_VAR", "42")
+        .execute
+        .ensureOk(true);
+} catch (ProcessStatusException e) {
+    writeln(e.result.status);         // exit code
+    writeln(e.result.output);         // output as is
+    writeln(e.result.maskedOutput);   // output with masked values replaced by ***
+    writeln(e.process.program, e.process.args, e.process.env, e.process.workdir);
+}
+```
+
+`ProcessStatusException` and `ProcessTimeoutException` are derived from `ProcessException`, and
+`process` is available in all of them. It is read-only: to run the process again, use
+`e.process.copy.execute`. If you ask for your own type of exception, for example
+`ensureOk!MyException`, then it gets only the message.
+If the program cannot be started, for example because it is missing, then
+`std.process.ProcessException` is thrown, which is a different type without this data.
+
 By default `execute` blocks the current thread. To wait in a different way, pass a wait strategy:
 `.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
 See the documentation of `isWaitStrategy` for the methods it has to provide.
@@ -191,7 +214,8 @@ auto result = Process("git")
 
 Masked values are replaced in `toString`, in the messages of exceptions thrown by `Process`,
 in the default message of `ensureStatus` and in the output attached to its message.
-`ProcessResult.output` and `ProcessTimeoutException.output` are not masked: mask them yourself if you log them.
+Data is not masked: `output` of `ProcessResult` and `ProcessTimeoutException`, and `args` and `env`
+of the process attached to an exception. Use `maskedOutput` and `process.toString` for logs.
 A message passed to `ensureStatus` explicitly is used as is.
 
 For environment variables, `toString` contains only their names: `env: [MY_TOKEN, MY_VAR]`.

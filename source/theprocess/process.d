@@ -19,7 +19,7 @@ version(Posix) {
 private import thepath;
 
 private import theprocess.utils;
-private import theprocess.exception: ProcessException;
+private import theprocess.exception: ProcessException, ProcessStatusException;
 version(Posix) {
     private import theprocess.exception: ProcessTimeoutException;
     private import theprocess.user_switch: prepareUserSwitch;
@@ -46,14 +46,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 /** Process result, produced by 'execute' method of Process.
   **/
 @safe immutable struct ProcessResult {
-    /// The program that was invoked to obtain this result.
-    private string _program;
-
-    /// The arguments passed to the program to obtain this result.
-    private string[] _args;
-
-    /// The values that must not appear in messages built from this result.
-    private string[] _masked;
+    /// The process that was executed to obtain this result.
+    private Process _process;
 
     /// exit code of the process
     int status;
@@ -65,17 +59,25 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     @disable this();
 
     private pure this(
-            in string program,
-            immutable string[] args,
-            immutable string[] masked,
+            immutable Process process,
             in int status,
             in string output) nothrow {
-        this._program = program.idup;
-        this._args = args;
-        this._masked = masked;
+        this._process = process;
         this.status = status;
         this.output = output.idup;
     }
+
+    /** Configuration of the process that produced this result.
+      *
+      * It is read-only. To run the process again, make a copy:
+      * `result.process.copy.execute`.
+      **/
+    const(Process) process() const { return _process; }
+
+    /** The output with the masked values replaced by `***`
+      * (see $(LREF Process.setMasked)).
+      **/
+    string maskedOutput() const { return _process.maskText(output); }
 
     /** Check if status is Ok.
       *
@@ -99,6 +101,11 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 
     /** Ensure that program exited with expected exit code.
       *
+      * By default, throws $(REF ProcessStatusException, theprocess, exception),
+      * that is a `ProcessException` with this result attached.
+      * If other type of exception is requested, then only the message
+      * is passed to it.
+      *
       * Params:
       *     msg = message to throw in exception in case of check failure
       *     add_output = if set to True, then output of command will be attached
@@ -110,9 +117,13 @@ private string maskValues(in string text, in string[] masked) @safe pure {
       **/
     auto ref ensureStatus(E : Throwable = ProcessException)(
             in string msg, in bool add_output, in int expected=0) const {
-        enforce!E(
-            isOk(expected),
-            !add_output ? msg : msg ~ "\nOutput: " ~ maskValues(output, _masked));
+        if (isNotOk(expected)) {
+            immutable text = add_output ? msg ~ "\nOutput: " ~ maskedOutput : msg;
+            static if (is(ProcessStatusException : E))
+                throw new ProcessStatusException(text, this);
+            else
+                enforce!E(false, text);
+        }
         return this;
     }
 
@@ -127,15 +138,9 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 
     /// ditto
     auto ref ensureStatus(E : Throwable = ProcessException)(in bool add_output, in int expected=0) const {
-        import std.algorithm.iteration: map;
-
-        // Formatting of the array escapes quotes and backslashes, and the
-        // masked value is not found after that, thus args are masked before.
         return ensureStatus!E(
-            maskValues(
-                "Program %s with args %s failed! Expected exit-code %s, got %s.".format(
-                    _program, _args.map!(a => maskValues(a, _masked)), expected, status),
-                _masked),
+            "%s failed! Expected exit-code %s, got %s.".format(
+                _process.describeCommand, expected, status),
             add_output,
             expected);
     }
@@ -281,6 +286,43 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         p3._args.should == ["arg7"];
     }
 
+    /// Program to run
+    string program() const { return _program; }
+
+    /// Arguments of the program. The masked values are not replaced.
+    const(string[]) args() const { return _args; }
+
+    /** Environment variables configured for the process, without the ones
+      * inherited from the current process. The masked values are not replaced.
+      **/
+    const(string[string]) env() const { return _env; }
+
+    /// Working directory. It is empty if not configured.
+    string workdir() const { return _workdir; }
+
+    /// Replace the masked values in the text by `***`.
+    package string maskText(in string text) const {
+        return maskValues(text, _masked);
+    }
+
+    /// Describe program and its args for messages, masked values are replaced.
+    private string describeCommand() const {
+        import std.algorithm.iteration: map;
+
+        // Formatting of the array escapes quotes and backslashes, and the
+        // masked value is not found after that, thus args are masked before.
+        return "Program %s with args %s".format(
+            maskText(_program), _args.map!(a => maskText(a)));
+    }
+
+    /// Build result of this process.
+    private ProcessResult makeResult(in int status, in string output) const {
+        // The copy is not referenced from anywhere else.
+        return ProcessResult(
+            () @trusted { return cast(immutable) this.copy(); }(),
+            status, output);
+    }
+
     /** Return string representation of process to be started.
       *
       * By default, only names of the configured environment variables are
@@ -305,15 +347,14 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             // masked value is not found after that, thus mask values before.
             string[string] shown;
             foreach(i; _env.byKeyValue)
-                shown[i.key] = maskValues(i.value, _masked);
+                shown[i.key] = maskText(i.value);
             env = "%s".format(shown);
         } else {
             env = "[%s]".format(_env.byKey.array.sort.join(", "));
         }
-        return maskValues(
+        return maskText(
             "Program: %s, args: %s, env: %s, workdir: %s".format(
-                _program, _args.join(" "), env, _workdir),
-            _masked);
+                _program, _args.join(" "), env, _workdir));
     }
 
     /** Set arguments for the process
@@ -519,7 +560,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
       * thus the context stays readable: `https://user:***@host/repo`.
       *
       * `ProcessResult.output` is not masked: it is the data produced by the
-      * program, and it is up to the caller to mask it when logging.
+      * program. Use `ProcessResult.maskedOutput` to log it.
       *
       * Could be called multiple times to mask more values.
       * Empty values are ignored.
@@ -621,7 +662,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             .withSecretEnv("TOKEN", `a"b\c`)
             .toString(showEnvValues: true).should ==
                 `Program: prog, args: , env: ["TOKEN":"***"], workdir: `;
-        ProcessResult("prog", [`a"b\c`], [`a"b\c`], 1, "")
+        Process("prog").withArgs(`a"b\c`).withMasked(`a"b\c`)
+            .makeResult(1, "")
             .ensureOk.shouldThrow!ProcessException.msg.should ==
                 `Program prog with args ["***"] failed! Expected exit-code 0, got 1.`;
     }
@@ -812,7 +854,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             in bool userLoginEnv=false) @trusted {
         auto user = getSystemUser(username);
         if (user.isNull)
-            throw new ProcessException("User %s does not exist".format(username));
+            throw new ProcessException(
+                "User %s does not exist".format(username), this.copy());
 
         _uid = user.get.uid;
         _gid = user.get.gid;
@@ -883,6 +926,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
                                 "Pre-exec hook failed, or cannot change user" :
                                 "Cannot change user",
                             _uid, _gid, e.msg, this.toString),
+                        this.copy(),
                         e);
                 }
             }
@@ -907,8 +951,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             config,
             max_output,
             _workdir));
-        return ProcessResult(
-            _program, _args.idup, _masked.idup, res.status, res.output);
+        return makeResult(res.status, res.output);
     }
 
     /** Execute the configured process and capture output,
@@ -968,10 +1011,9 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             immutable left = timeout - (MonoTime.currTime - start);
             if (left <= Duration.zero)
                 throw new ProcessTimeoutException(
-                    maskValues(
-                        "Program %s with args %s did not complete in %s and was killed.\nOutput: %s".format(
-                            _program, _args, timeout, output[]),
-                        _masked),
+                    "%s did not complete in %s and was killed.\nOutput: %s".format(
+                        describeCommand, timeout, maskText(output[])),
+                    this.copy(),
                     output[]);
             return left;
         }
@@ -998,8 +1040,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         }
         completed = true;
 
-        return ProcessResult(
-            _program, _args.idup, _masked.idup, res.status, output[]);
+        return makeResult(res.status, output[]);
     }
 
     /// Read available data from fd. Returns empty slice on end of file.
@@ -1093,9 +1134,9 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         string[] env_arr = env.byKeyValue.map!(
             (i) => "%s=%s".format(i.key, i.value)
         ).array;
-        enforce!ProcessException(
-            std.process.execvpe(_program, [_program] ~ _args, env_arr) != -1,
-            "Cannot exec program %s".format(this.toString));
+        if (std.process.execvpe(_program, [_program] ~ _args, env_arr) == -1)
+            throw new ProcessException(
+                "Cannot exec program %s".format(this.toString), this.copy());
     }
 }
 
@@ -1131,6 +1172,49 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     process.toString.should ==
         "Program: my-program, args: --verbose --help arg2 arg3, " ~
         "env: [MY_VAR, MY_VAR_2], workdir: /some/other/path";
+}
+
+/// Get data about the failed process from the exception
+@safe unittest {
+    import unit_threaded.assertions;
+
+    static class CustomException : Exception {
+        mixin basicExceptionCtors;
+    }
+
+    auto process = Process("my-program")
+        .withArgs("--token", "s3cret")
+        .withSecretEnv("MY_TOKEN", "s3cret")
+        .inWorkDir("/my/path");
+    auto result = process.makeResult(42, "Bad token s3cret");
+
+    // Changes of the process after run do not affect the result
+    process.setEnv("MY_TOKEN", "other");
+    process.setArgs("other");
+
+    auto error = collectException!ProcessStatusException(
+        result.ensureOk("My message", true));
+    (error !is null).shouldBeTrue;
+    error.msg.should == "My message\nOutput: Bad token ***";
+    error.result.status.should == 42;
+    error.result.output.should == "Bad token s3cret";
+    error.result.maskedOutput.should == "Bad token ***";
+    error.process.program.should == "my-program";
+    error.process.args.should == ["--token", "s3cret"];
+    error.process.env.should == ["MY_TOKEN": "s3cret"];
+    error.process.workdir.should == "/my/path";
+
+    // The process cannot be started from the exception or result by accident,
+    // only via explicit copy.
+    static foreach(call; ["execute()", "spawn()", "pipe()"]) {
+        static assert(!__traits(compiles, mixin("error.process." ~ call)));
+        static assert(!__traits(compiles, mixin("result.process." ~ call)));
+        static assert(__traits(compiles, mixin("error.process.copy." ~ call)));
+    }
+
+    // Exception of custom type gets only the message
+    result.ensureOk!CustomException("My message")
+        .shouldThrowWithMessage!CustomException("My message");
 }
 
 /// Test simple execution of the script
@@ -1229,7 +1313,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         "Error message\nOutput: %s".format("Test out: Hello World, the Void"));
     result.ensureOk(true, 42).shouldThrowWithMessage!ProcessException(
         "Program %s with args %s failed! Expected exit-code %s, got %s.\nOutput: %s".format(
-            result._program, result._args, 42, 0, "Test out: Hello World, the Void"));
+            result.process.program, result.process.args, 42, 0, "Test out: Hello World, the Void"));
 }
 
 /// Test simple execution of the script with user (use current user)
@@ -1405,7 +1489,7 @@ version(Posix) @safe unittest {
     // Default message: both the args and the attached output are masked
     result.ensureOk(true, 42).shouldThrowWithMessage!ProcessException(
         "Program %s with args %s failed! Expected exit-code %s, got %s.\nOutput: %s".format(
-            result._program, ["***"], 42, 0, "Test out: ***, ***"));
+            result.process.program, ["***"], 42, 0, "Test out: ***, ***"));
 
     // Custom message: the attached output is masked
     result.ensureOk("Error message", true, 42).shouldThrowWithMessage!ProcessException(
@@ -1468,6 +1552,8 @@ version(Posix) @safe unittest {
     error.output.should == pid ~ " s3cret\n";
     error.msg.canFind("Output: " ~ pid ~ " ***").shouldBeTrue;
     error.msg.canFind("s3cret").shouldBeFalse;
+    error.maskedOutput.should == pid ~ " ***\n";
+    error.process.program.should == "sh";
     isProcessRunning(pid.to!int).shouldBeFalse;
 
     // Process that never stops writing
@@ -1528,8 +1614,10 @@ version(Posix) @safe unittest {
     if (geteuid() == 0)
         return;
 
-    Process("true").withUID(geteuid() + 1).execute
-        .shouldThrow!ProcessException;
+    auto error = collectException!ProcessException(
+        Process("true").withUID(geteuid() + 1).execute);
+    (error !is null).shouldBeTrue;
+    error.process.program.should == "true";
 
     // Other errors are reported as is
     Process("some-missing-program").withUser(getCurrentUser().name).execute

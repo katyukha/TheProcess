@@ -10,7 +10,7 @@ theprocess
 ├── source/theprocess/
 │   ├── package.d          public API: re-exports from the modules below
 │   ├── process.d          Process, ProcessResult
-│   ├── exception.d        ProcessException, ProcessTimeoutException
+│   ├── exception.d        ProcessException, ProcessStatusException, ProcessTimeoutException
 │   ├── wait_strategy.d    isWaitStrategy, PollWaitStrategy (Posix)
 │   ├── user_switch.d      change of the user, internal (Posix)
 │   └── utils.d            program lookup, process check, system users
@@ -49,7 +49,8 @@ values, `std.process.Config`, and on Posix the target uid, gid and username.
 `setMasked` and `setSecretEnv` register values that must not appear in text composed by
 the library. `maskValues` replaces them by `***` in `toString`, in messages of
 exceptions, in the default message of `ensureStatus` and in the output attached to it.
-The raw output (`ProcessResult.output`, `ProcessTimeoutException.output`) is not masked.
+Data is never masked: `output` of results and exceptions, `args` and `env` of a process.
+`maskedOutput` is provided next to `output`.
 
 `toString` contains only names of the environment variables, unless it is called
 with `showEnvValues: true`: a value that nobody registered as masked may be a secret too.
@@ -58,9 +59,20 @@ contain the values.
 
 ## `ProcessResult`
 
-A `@safe immutable struct` returned by `execute`. `ensureStatus` (alias `ensureOk`) has
+A `@safe immutable struct` returned by `execute`. It keeps a copy of the `Process`. `ensureStatus` (alias `ensureOk`) has
 four overloads over message, `add_output` and expected exit code, and takes the type of
 the exception as a template parameter, `ProcessException` by default.
+
+## Exceptions
+
+`ProcessException` carries the `Process` that caused it. It is empty only if the groups of
+the user cannot be read, or if the exception was created by other code.
+It is `const`, as well as `ProcessResult.process`, and the methods that run a process are
+not, so a process cannot be started from an exception by accident. Keep them non-`const`.
+`ProcessStatusException` adds the `ProcessResult`, `ProcessTimeoutException` the partial
+output. `ensureStatus` throws `ProcessStatusException` if the requested type is its base
+class, as the default one is. Other types get only the message.
+Errors of `std.process`, such as a missing program, are passed to the caller as is.
 
 ## Timeout and wait strategies (Posix)
 

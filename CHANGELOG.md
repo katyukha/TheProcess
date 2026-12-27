@@ -38,6 +38,15 @@
   See `isWaitStrategy` and the default `PollWaitStrategy`.
 - Subpackage `theprocess:vibe` with `VibeWaitStrategy`, that allows to execute processes in
   vibe.d applications without blocking other fibers (Posix only).
+- `ProcessStatusException` (a `ProcessException`) — thrown by `ensureStatus` / `ensureOk` by
+  default, with the `ProcessResult` (exit code and output) attached. Custom types of
+  exceptions get only the message, as before.
+- `ProcessException.process` — read-only configuration of the process that caused the
+  exception.
+- `Process.program`, `Process.args`, `Process.env`, `Process.workdir` — read-only access to
+  the configuration, and `ProcessResult.process`.
+- `ProcessResult.maskedOutput` and `ProcessTimeoutException.maskedOutput` — the output with
+  masked values replaced by `***`.
 
 ---
 
