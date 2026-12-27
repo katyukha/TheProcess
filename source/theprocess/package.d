@@ -8,3 +8,5 @@ public import theprocess.exception: ProcessException, ProcessStatusException;
 version(Posix) public import theprocess.exception: ProcessTimeoutException;
 version(Posix) public import theprocess.wait_strategy: isWaitStrategy, PollWaitStrategy;
 version(Posix) public import theprocess.utils: SystemUser, getSystemUser, getCurrentUser, isCurrentUser, systemUserExists;
+version(linux) public import theprocess.process_info: ProcessInfo, getProcessInfo;
+version(OSX) public import theprocess.process_info: ProcessInfo, getProcessInfo;

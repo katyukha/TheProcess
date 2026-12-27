@@ -295,6 +295,25 @@ if (isProcessRunning(pid.processID))
 
 Works on Posix (via `kill(pid, 0)`) and Windows (via `GetExitCodeProcess`).
 
+### Getting information about a running process
+
+```d
+import theprocess: getProcessInfo, getSystemUser;
+
+// Send a signal only if the process belongs to the expected user
+auto info = getProcessInfo(pid);
+if (!info.isNull && info.get.uid == getSystemUser("odoo").get.uid)
+    kill(pid, SIGTERM);
+```
+
+Works on Linux and macOS. The result contains `pid`, `uid` (effective) and `startTime` (accurate to
+about a second). It is null if there is no such process, or if it cannot be inspected: without root, this is
+the case for processes of other users on macOS, and on Linux if `/proc` is mounted with `hidepid`.
+
+The same UID does not prove that it is the same process: a PID may be reused after the process has exited.
+To notice it, check that `startTime` is not later than the time when the PID was saved (allow a couple of
+seconds), or compare `startTime` of two results.
+
 ### Resolving a program from PATH
 
 ```d

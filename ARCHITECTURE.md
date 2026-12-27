@@ -13,6 +13,7 @@ theprocess
 │   ├── exception.d        ProcessException, ProcessStatusException, ProcessTimeoutException
 │   ├── wait_strategy.d    isWaitStrategy, PollWaitStrategy (Posix)
 │   ├── user_switch.d      change of the user, internal (Posix)
+│   ├── process_info.d     ProcessInfo, getProcessInfo (Linux and macOS)
 │   └── utils.d            program lookup, process check, system users
 └── subPackages/vibe/      theprocess:vibe, VibeWaitStrategy (Posix)
 ```
@@ -113,6 +114,18 @@ Details:
 - `setUID` alone does not change the gid.
 - Hooks from the config provided by the caller run before the change of the user.
 - `execv` applies the change to the current process.
+
+## Information about a process (Linux and macOS)
+
+`getProcessInfo` returns null whenever the process cannot be inspected, so that a caller
+that checks the owner before sending a signal refuses in this case.
+
+- On Linux, UID is read from `/proc/<pid>/status`, and not from the owner of the directory,
+  which is root for processes that are not dumpable. The time of start comes from
+  `/proc/<pid>/stat` and the boot time in `/proc/stat`. `stat` is read twice to notice that
+  the PID was reused in between.
+- On macOS, `proc_pidinfo` is used. druntime has no bindings for it, so they are declared
+  in the module.
 
 ## Utilities
 

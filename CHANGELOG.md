@@ -47,6 +47,8 @@
   the configuration, and `ProcessResult.process`.
 - `ProcessResult.maskedOutput` and `ProcessTimeoutException.maskedOutput` — the output with
   masked values replaced by `***`.
+- `getProcessInfo` — effective UID and time of start of a running process by its PID (Linux and
+  macOS only).
 
 ---
 
