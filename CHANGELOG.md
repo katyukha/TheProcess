@@ -1,5 +1,60 @@
 # Changelog
 
+## Release v0.2.0
+
+### Breaking
+
+- If the user cannot be changed, then `execute`, `spawn` and `pipe` throw `ProcessException`
+  instead of `ErrnoException`.
+- `Process.toString`, and thus the messages of exceptions built on it, contains only names of
+  environment variables, without values. Use `toString(showEnvValues: true)` to include
+  the values, masked values are still replaced by `***`.
+
+### Security
+
+- A process started as another user (`withUser`, `withUID`, `withGID`) no longer keeps
+  supplementary groups of the caller, usually root. It gets the groups of the target user, or
+  only the target group if there is no such user, or if only the group is changed.
+  Note that `withUID` alone does not change the GID, thus the process still runs with the
+  current group: use `withGID` too, or `withUser`.
+  The same applies to `execv`.
+
+### Changed
+
+- The user is changed only in the started process. Previously, the real UID and GID of the
+  current process were changed for a while too, which affected all its threads.
+
+### Fixed
+
+- `preExecFunction` and `preExecDelegate` of the config passed to `setConfig` / `withConfig`
+  are not ignored anymore. They are called before the change of the user.
+- Masked values that contain quotes, backslashes or other characters escaped by formatting are
+  replaced in the default message of `ensureStatus` too.
+
+### Added
+
+- `Process.execute` got overloads that accept `timeout` (Posix only). A process that does not
+  complete in time is killed, and `ProcessTimeoutException` (a `ProcessException`) with the
+  output collected so far is thrown.
+- `Process.execute` accepts a wait strategy (Posix only), that defines how to wait for the
+  process. This allows to integrate it with event loops, for example to not block other fibers.
+  See `isWaitStrategy` and the default `PollWaitStrategy`.
+- Subpackage `theprocess:vibe` with `VibeWaitStrategy`, that allows to execute processes in
+  vibe.d applications without blocking other fibers (Posix only).
+- `ProcessStatusException` (a `ProcessException`) — thrown by `ensureStatus` / `ensureOk` by
+  default, with the `ProcessResult` (exit code and output) attached. Custom types of
+  exceptions get only the message, as before.
+- `ProcessException.process` — read-only configuration of the process that caused the
+  exception.
+- `Process.program`, `Process.args`, `Process.env`, `Process.workdir` — read-only access to
+  the configuration, and `ProcessResult.process`.
+- `ProcessResult.maskedOutput` and `ProcessTimeoutException.maskedOutput` — the output with
+  masked values replaced by `***`.
+- `getProcessInfo` — effective UID and time of start of a running process by its PID (Linux and
+  macOS only).
+
+---
+
 ## Release v0.1.3
 
 ### Added

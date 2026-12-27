@@ -29,5 +29,15 @@ jobs:
       - name: Run tests
         run: dub test -b unittest-cov
 
+      - name: Run tests (vibe)
+        if: runner.os != 'Windows'
+        run: dub test :vibe
+
       - name: Upload coverage to codecov
         uses: codecov/codecov-action@v7
+
+      # Change of the user can be tested only as root.
+      # Runs last, because it overwrites coverage reports.
+      - name: Run tests as root
+        if: runner.os == 'Linux'
+        run: sudo env "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" ./build/theprocess-test-unittest

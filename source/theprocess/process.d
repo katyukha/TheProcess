@@ -13,12 +13,18 @@ private import std.format: format;
 
 version(Posix) {
     private import core.sys.posix.unistd;
+    private import core.time: Duration, MonoTime;
 }
 
 private import thepath;
 
 private import theprocess.utils;
-private import theprocess.exception: ProcessException;
+private import theprocess.exception: ProcessException, ProcessStatusException;
+version(Posix) {
+    private import theprocess.exception: ProcessTimeoutException;
+    private import theprocess.user_switch: prepareUserSwitch;
+    private import theprocess.wait_strategy: isWaitStrategy, PollWaitStrategy;
+}
 
 
 /** Replace every occurrence of the masked values in the text by `***`.
@@ -40,14 +46,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 /** Process result, produced by 'execute' method of Process.
   **/
 @safe immutable struct ProcessResult {
-    /// The program that was invoked to obtain this result.
-    private string _program;
-
-    /// The arguments passed to the program to obtain this result.
-    private string[] _args;
-
-    /// The values that must not appear in messages built from this result.
-    private string[] _masked;
+    /// The process that was executed to obtain this result.
+    private Process _process;
 
     /// exit code of the process
     int status;
@@ -59,17 +59,25 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     @disable this();
 
     private pure this(
-            in string program,
-            immutable string[] args,
-            immutable string[] masked,
+            immutable Process process,
             in int status,
             in string output) nothrow {
-        this._program = program.idup;
-        this._args = args;
-        this._masked = masked;
+        this._process = process;
         this.status = status;
         this.output = output.idup;
     }
+
+    /** Configuration of the process that produced this result.
+      *
+      * It is read-only. To run the process again, make a copy:
+      * `result.process.copy.execute`.
+      **/
+    const(Process) process() const { return _process; }
+
+    /** The output with the masked values replaced by `***`
+      * (see $(LREF Process.setMasked)).
+      **/
+    string maskedOutput() const { return _process.maskText(output); }
 
     /** Check if status is Ok.
       *
@@ -93,6 +101,11 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 
     /** Ensure that program exited with expected exit code.
       *
+      * By default, throws $(REF ProcessStatusException, theprocess, exception),
+      * that is a `ProcessException` with this result attached.
+      * If other type of exception is requested, then only the message
+      * is passed to it.
+      *
       * Params:
       *     msg = message to throw in exception in case of check failure
       *     add_output = if set to True, then output of command will be attached
@@ -104,9 +117,13 @@ private string maskValues(in string text, in string[] masked) @safe pure {
       **/
     auto ref ensureStatus(E : Throwable = ProcessException)(
             in string msg, in bool add_output, in int expected=0) const {
-        enforce!E(
-            isOk(expected),
-            !add_output ? msg : msg ~ "\nOutput: " ~ maskValues(output, _masked));
+        if (isNotOk(expected)) {
+            immutable text = add_output ? msg ~ "\nOutput: " ~ maskedOutput : msg;
+            static if (is(ProcessStatusException : E))
+                throw new ProcessStatusException(text, this);
+            else
+                enforce!E(false, text);
+        }
         return this;
     }
 
@@ -122,10 +139,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     /// ditto
     auto ref ensureStatus(E : Throwable = ProcessException)(in bool add_output, in int expected=0) const {
         return ensureStatus!E(
-            maskValues(
-                "Program %s with args %s failed! Expected exit-code %s, got %s.".format(
-                    _program, _args, expected, status),
-                _masked),
+            "%s failed! Expected exit-code %s, got %s.".format(
+                _process.describeCommand, expected, status),
             add_output,
             expected);
     }
@@ -196,23 +211,14 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     private string[] _masked;
     private std.process.Config _config=std.process.Config.none;
 
-    /* TODO: May be it have sense to add somekind of lock
-     *       to wrap execution of process in multithreaded mode.
-     *       It seems that this is needed on Posix systems,
-     *       especially in case when running process with different
-     *       uid/git, that requires temporary change of uid/gid of current
-     *       process, but uid and gid are attributes of process, not thread.
-     */
-
     version(Posix) {
-        /* On posix we have ability to run process with different user,
-         * thus we have to keep desired uid/gid to run process with and
-         * original uid/git to revert uid/gid change after process completed.
-         */
+        /// User and group to run process with
         private Nullable!uid_t _uid;
         private Nullable!gid_t _gid;
-        private Nullable!uid_t _original_uid;
-        private Nullable!gid_t _original_gid;
+
+        /// Login of the user set via setUser. Several users may share one UID,
+        /// thus UID is not enough to find groups of the user.
+        private string _username;
     }
 
     /** Create new Process instance to run specified program.
@@ -250,8 +256,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         version(Posix) {
             res._uid = this._uid;
             res._gid = this._gid;
-            res._original_uid = this._original_uid;
-            res._original_gid = this._original_gid;
+            res._username = this._username;
         }
         return res;
     }
@@ -281,16 +286,75 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         p3._args.should == ["arg7"];
     }
 
+    /// Program to run
+    string program() const { return _program; }
+
+    /// Arguments of the program. The masked values are not replaced.
+    const(string[]) args() const { return _args; }
+
+    /** Environment variables configured for the process, without the ones
+      * inherited from the current process. The masked values are not replaced.
+      **/
+    const(string[string]) env() const { return _env; }
+
+    /// Working directory. It is empty if not configured.
+    string workdir() const { return _workdir; }
+
+    /// Replace the masked values in the text by `***`.
+    package string maskText(in string text) const {
+        return maskValues(text, _masked);
+    }
+
+    /// Describe program and its args for messages, masked values are replaced.
+    private string describeCommand() const {
+        import std.algorithm.iteration: map;
+
+        // Formatting of the array escapes quotes and backslashes, and the
+        // masked value is not found after that, thus args are masked before.
+        return "Program %s with args %s".format(
+            maskText(_program), _args.map!(a => maskText(a)));
+    }
+
+    /// Build result of this process.
+    private ProcessResult makeResult(in int status, in string output) const {
+        // The copy is not referenced from anywhere else.
+        return ProcessResult(
+            () @trusted { return cast(immutable) this.copy(); }(),
+            status, output);
+    }
+
     /** Return string representation of process to be started.
       *
+      * By default, only names of the configured environment variables are
+      * included, because the values often contain secrets. Thus the values never
+      * appear in the messages of exceptions, or when the process is formatted
+      * with `%s`.
+      *
       * The masked values (see $(LREF Process.setMasked)) are replaced
-      * by `***`.
+      * by `***` in any case.
+      *
+      * Params:
+      *     showEnvValues = if set to True, then values of the environment
+      *         variables are included too.
       **/
-    string toString() const {
-        return maskValues(
+    string toString(in bool showEnvValues=false) const {
+        import std.algorithm.sorting: sort;
+        import std.array: array;
+
+        string env;
+        if (showEnvValues) {
+            // Formatting of the array escapes quotes and backslashes, and the
+            // masked value is not found after that, thus mask values before.
+            string[string] shown;
+            foreach(i; _env.byKeyValue)
+                shown[i.key] = maskText(i.value);
+            env = "%s".format(shown);
+        } else {
+            env = "[%s]".format(_env.byKey.array.sort.join(", "));
+        }
+        return maskText(
             "Program: %s, args: %s, env: %s, workdir: %s".format(
-                _program, _args.join(" "), _env, _workdir),
-            _masked);
+                _program, _args.join(" "), env, _workdir));
     }
 
     /** Set arguments for the process
@@ -496,7 +560,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
       * thus the context stays readable: `https://user:***@host/repo`.
       *
       * `ProcessResult.output` is not masked: it is the data produced by the
-      * program, and it is up to the caller to mask it when logging.
+      * program. Use `ProcessResult.maskedOutput` to log it.
       *
       * Could be called multiple times to mask more values.
       * Empty values are ignored.
@@ -549,6 +613,21 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         return result;
     }
 
+    /// Ensure that values of environment variables are shown only on request
+    unittest {
+        import unit_threaded.assertions;
+
+        auto p = Process("prog")
+            .withEnv(["VAR_C": "val-c", "VAR_A": "val-a", "VAR_B": "val-b"]);
+        p.toString.should ==
+            "Program: prog, args: , env: [VAR_A, VAR_B, VAR_C], workdir: ";
+        "%s".format(p).should == p.toString;
+
+        Process("prog").withEnv("MY_VAR", "42")
+            .toString(showEnvValues: true).should ==
+                `Program: prog, args: , env: ["MY_VAR":"42"], workdir: `;
+    }
+
     /// Ensure that masked values do not appear in text representation
     unittest {
         import unit_threaded.assertions;
@@ -558,7 +637,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             .withMasked("s3cret")
             .withSecretEnv("GIT_TOKEN", "t0ken");
 
-        p.toString.should ==
+        p.toString(showEnvValues: true).should ==
             `Program: git, args: clone https://user:***@host/repo, ` ~
             `env: ["GIT_TOKEN":"***"], workdir: `;
 
@@ -567,7 +646,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         p._env.should == ["GIT_TOKEN": "t0ken"];
 
         // Masks survive derivation of new process
-        (p ~ "--depth=1").toString.should ==
+        (p ~ "--depth=1").toString(showEnvValues: true).should ==
             `Program: git, args: clone https://user:***@host/repo --depth=1, ` ~
             `env: ["GIT_TOKEN":"***"], workdir: `;
 
@@ -577,6 +656,16 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             .withArgs("pass-and-more", "pass")
             .withMasked("pass", "pass-and-more")
             .toString.should == "Program: prog, args: *** ***, env: [], workdir: ";
+
+        // Values that are escaped when formatted are masked too
+        Process("prog")
+            .withSecretEnv("TOKEN", `a"b\c`)
+            .toString(showEnvValues: true).should ==
+                `Program: prog, args: , env: ["TOKEN":"***"], workdir: `;
+        Process("prog").withArgs(`a"b\c`).withMasked(`a"b\c`)
+            .makeResult(1, "")
+            .ensureOk.shouldThrow!ProcessException.msg.should ==
+                `Program prog with args ["***"] failed! Expected exit-code 0, got 1.`;
     }
 
     /** Run process with new environment
@@ -597,9 +686,13 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     }
 
     /** Set process configuration
+      *
+      * On Posix, `preExecFunction` and `preExecDelegate` of the config
+      * are called before the change of the user (see `setUser`), thus they run
+      * with permissions of the current process. They are ignored by `execv`.
       **/
     void setConfig(in std.process.Config config) {
-        _config.flags = config.flags;
+        _config = config;
     }
 
     /** Return a new Process with the process configuration set to the
@@ -655,6 +748,10 @@ private string maskValues(in string text, in string[] masked) @safe pure {
 
     /** Set UID to run process with
       *
+      * If UID differs from the current one, then supplementary groups of the
+      * process are set to the groups of this user. GID is not changed,
+      * use `setGID` to change it.
+      *
       * Params:
       *     uid = UID (id of system user) to run process with
       *
@@ -664,6 +761,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
       **/
     version(Posix) void setUID(in uid_t uid) {
         _uid = uid;
+        _username = null;
     }
 
     /** Return a new Process configured to run with the given UID,
@@ -676,6 +774,9 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     }
 
     /** Set GID to run process with
+      *
+      * If only GID is set, and it differs from the current one, then it becomes
+      * the only group of the process.
       *
       * Params:
       *     gid = GID (id of system group) to run process with
@@ -700,7 +801,14 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     /** Run process as specified user
       *
       * If this method applied, then the UID and GID to run process with
-      * will be taked from record in passwd database
+      * will be taked from record in passwd database.
+      * The supplementary groups are set to the groups of that user.
+      *
+      * The user is changed in the started process only, thus it is safe to
+      * start processes from several threads. If it cannot be changed (usually
+      * this requires root), then `execute`, `spawn` and `pipe` throw
+      * `ProcessException`, and `execv` throws `ErrnoException`.
+      * If process already runs as that user, then nothing is changed.
       *
       * Note, that only UID and GID are changed by default: the environment
       * of the process still describes the caller. In particular `HOME`,
@@ -746,10 +854,12 @@ private string maskValues(in string text, in string[] masked) @safe pure {
             in bool userLoginEnv=false) @trusted {
         auto user = getSystemUser(username);
         if (user.isNull)
-            throw new ProcessException("User %s does not exist".format(username));
+            throw new ProcessException(
+                "User %s does not exist".format(username), this.copy());
 
         _uid = user.get.uid;
         _gid = user.get.gid;
+        _username = user.get.name;
 
         if (userWorkDir)
             _workdir = user.get.homeDir;
@@ -778,101 +888,50 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         return result;
     }
 
-    /// Called before running process to run pre-exec hooks;
-    private void setUpProcess() {
+    /** Call `start` with the config to be used to start the process.
+      *
+      * On Posix, this config changes the user in the child process.
+      * The current process is not changed, because its user is shared by all
+      * the threads.
+      **/
+    private T startWithConfig(T)(
+            scope T delegate(std.process.Config config) @safe start) {
         version(Posix) {
-            /* We set real user and real group here,
-             * keeping original effective user and effective group
-             * (usually original user/group is root, when such logic used)
-             * Later in preExecFunction, we can update effective user
-             * for child process to be same as real user.
-             * This is needed, because bash, changes effective user to real
-             * user when effective user is different from real.
-             * Thus, we have to set both real user and effective user
-             * for child process.
-             *
-             * We can accomplish this in two steps:
-             *     - Change real uid/gid here for current process
-             *     - Change effective uid/gid to match real uid/gid
-             *       in preexec fuction.
-             * Because preexec function is executed in child process,
-             * that will be replaced by specified command proces, it works.
-             *
-             * Also, note, that first we have to change group ID, because
-             * when we change user id first, it may not be possible to change
-             * group.
-             */
+            const userSwitch = prepareUserSwitch(_uid, _gid, _username);
+            if (!userSwitch.isNull) {
+                const target = userSwitch.get;
+                auto userHook = _config.preExecDelegate;
 
-             /*
-              * TODO: May be it have sense to change effective user/group
-              *       instead of real user, and update real user in
-              *       child process.
-              */
-
-            // TODO: It seems that in latest releases better preexec function was implemented
-            //       Check it, may be it have sense to use it.
-            if (!_gid.isNull && _gid.get != getgid) {
-                _original_gid = getgid().nullable;
-                errnoEnforce(
-                    setregid(_gid.get, -1) == 0,
-                    "Cannot set real GID to %s before starting process: %s".format(
-                        _gid, this.toString));
-            }
-            if (!_uid.isNull && _uid.get != getuid) {
-                _original_uid = getuid().nullable;
-                errnoEnforce(
-                    setreuid(_uid.get, -1) == 0,
-                    "Cannot set real UID to %s before starting process: %s".format(
-                        _uid, this.toString));
-            }
-
-            if (!_original_uid.isNull || !_original_gid.isNull)
-                _config.preExecFunction = () @trusted nothrow @nogc {
-                    /* Because we cannot pass any parameters here,
-                     * we just need to make real user/group equal to
-                     * effective user/group for child proces.
-                     * This is needed, because bash could change effective user
-                     * when it is different from real user.
-                     *
-                     * We change here effective user/group equal
-                     * to real user/group because we have changed
-                     * real user/group in parent process
-                     * before running this function.
-                     *
-                     * Also, note, that this function will be executed
-                     * in child process, just before calling execve.
-                     */
-                    if (setegid(getgid) != 0)
+                std.process.Config config = _config;
+                config.preExecDelegate = () @safe nothrow @nogc {
+                    if (userHook !is null && !userHook())
                         return false;
-                    if (seteuid(getuid) != 0)
-                        return false;
-                    return true;
+                    return target.apply();
                 };
 
-        }
-    }
+                try
+                    return start(config);
+                catch (std.process.ProcessException e) {
+                    import std.algorithm.searching: canFind;
 
-    /// Called after process started to run post-exec hooks;
-    private void tearDownProcess() {
-        version(Posix) {
-            // Restore original uid/gid after process started, then clear
-            // the saved values so re-running this Process is safe.
-            if (!_original_gid.isNull) {
-                errnoEnforce(
-                    setregid(_original_gid.get, -1) == 0,
-                    "Cannot restore real GID to %s after process started: %s".format(
-                        _original_gid, this.toString));
-                _original_gid.nullify();
+                    // Phobos does not provide other way to distinguish
+                    // failed hook from, for example, missing program.
+                    if (!e.msg.canFind("preExecDelegate"))
+                        throw e;
+                    immutable hasHook = _config.preExecFunction !is null
+                        || userHook !is null;
+                    throw new ProcessException(
+                        "%s (uid: %s, gid: %s) before starting process: %s. %s".format(
+                            hasHook ?
+                                "Pre-exec hook failed, or cannot change user" :
+                                "Cannot change user",
+                            _uid, _gid, e.msg, this.toString),
+                        this.copy(),
+                        e);
+                }
             }
-            if (!_original_uid.isNull) {
-                errnoEnforce(
-                    setreuid(_original_uid.get, -1) == 0,
-                    "Cannot restore real UID to %s after process started: %s".format(
-                        _original_uid, this.toString));
-                _original_uid.nullify();
-            }
-            _config.preExecFunction = null;
         }
+        return start(_config);
     }
 
     /** Execute the configured process and capture output.
@@ -886,45 +945,150 @@ private string maskValues(in string text, in string[] masked) @safe pure {
       *
       **/
     auto execute(in size_t max_output=size_t.max) {
-        setUpProcess();
-        scope(exit) tearDownProcess();
-        auto res = std.process.execute(
+        auto res = startWithConfig((std.process.Config config) => std.process.execute(
             [_program] ~ _args,
             _env,
-            _config,
+            config,
             max_output,
-            _workdir);
-        return ProcessResult(
-            _program, _args.idup, _masked.idup, res.status, res.output);
+            _workdir));
+        return makeResult(res.status, res.output);
+    }
+
+    /** Execute the configured process and capture output,
+      * but kill the process if it does not complete in time.
+      *
+      * Only the process itself is killed (via SIGKILL), the processes started
+      * by it are not.
+      *
+      * Available only on Posix.
+      *
+      * Params:
+      *     timeout = max time to wait for the process to complete.
+      *     max_output = max size of output to capture.
+      *     ws = defines how to wait for the process,
+      *         see $(REF isWaitStrategy, theprocess, wait_strategy).
+      *         By default, the current thread is blocked.
+      *
+      * Returns:
+      *     ProcessResult instance that contains output and exit-code
+      *     of program
+      *
+      * Throws:
+      *     $(REF ProcessTimeoutException, theprocess, exception) if process
+      *     did not complete in time.
+      *
+      * Examples:
+      * ---
+      * auto result = Process("my-program").execute(timeout: 30.seconds);
+      * ---
+      **/
+    version(Posix) auto execute(
+            in Duration timeout,
+            in size_t max_output=size_t.max) {
+        return execute(PollWaitStrategy(), timeout, max_output);
+    }
+
+    /// ditto
+    version(Posix) auto execute(WS)(
+            WS ws,
+            in Duration timeout=Duration.max,
+            in size_t max_output=size_t.max) if (isWaitStrategy!WS) {
+        import core.time: msecs;
+        import std.algorithm.comparison: min;
+        import std.array: appender;
+
+        immutable start = MonoTime.currTime;
+        auto output = appender!string;
+
+        auto pipes = this.pipe(
+            _config.flags & std.process.Config.Flags.stderrPassThrough ?
+                Redirect.stdout : Redirect.stdout | Redirect.stderrToStdout);
+
+        bool completed = false;
+        scope(exit) if (!completed) killAndReap(pipes.pid);
+
+        Duration ensureTimeLeft() {
+            immutable left = timeout - (MonoTime.currTime - start);
+            if (left <= Duration.zero)
+                throw new ProcessTimeoutException(
+                    "%s did not complete in %s and was killed.\nOutput: %s".format(
+                        describeCommand, timeout, maskText(output[])),
+                    this.copy(),
+                    output[]);
+            return left;
+        }
+
+        // The output over the limit is still read, otherwise the process
+        // could block on write to the full pipe.
+        auto buffer = new ubyte[](64 * 1024);
+        while (true) {
+            if (!ws.waitReadable(pipes.stdout.fileno, ensureTimeLeft()))
+                continue;
+            const chunk = readChunk(pipes.stdout.fileno, buffer);
+            if (chunk.length == 0)
+                break;
+            output.put(cast(const(char)[]) chunk[0 .. min($, max_output - output[].length)]);
+        }
+
+        // Closed output does not mean that process has exited.
+        auto pause = 1.msecs;
+        auto res = tryWait(pipes.pid);
+        while (!res.terminated) {
+            ws.sleep(min(pause, ensureTimeLeft()));
+            pause = min(pause * 2, 16.msecs);
+            res = tryWait(pipes.pid);
+        }
+        completed = true;
+
+        return makeResult(res.status, output[]);
+    }
+
+    /// Read available data from fd. Returns empty slice on end of file.
+    version(Posix) private static ubyte[] readChunk(
+            in int fd, return scope ubyte[] buffer) @trusted {
+        import core.stdc.errno: errno, EINTR;
+
+        while (true) {
+            immutable size = core.sys.posix.unistd.read(
+                fd, buffer.ptr, buffer.length);
+            if (size >= 0)
+                return buffer[0 .. size];
+            errnoEnforce(
+                errno == EINTR, "Cannot read the output of the process");
+        }
+    }
+
+    /// Kill the process and wait for it, to not leave a zombie.
+    version(Posix) private static void killAndReap(Pid pid) @trusted {
+        import core.sys.posix.signal: SIGKILL;
+
+        std.process.kill(pid, SIGKILL);
+        std.process.wait(pid);
     }
 
     /// Spawn process
     auto spawn(File stdin=std.stdio.stdin,
                File stdout=std.stdio.stdout,
                File stderr=std.stdio.stderr) {
-        setUpProcess();
-        scope(exit) tearDownProcess();
-        auto res = std.process.spawnProcess(
+        auto res = startWithConfig((std.process.Config config) => std.process.spawnProcess(
             [_program] ~ _args,
             stdin,
             stdout,
             stderr,
             _env,
-            _config,
-            _workdir);
+            config,
+            _workdir));
         return res;
     }
 
     /// Pipe process
     auto pipe(in Redirect redirect=Redirect.all) {
-        setUpProcess();
-        scope(exit) tearDownProcess();
-        auto res = std.process.pipeProcess(
+        auto res = startWithConfig((std.process.Config config) => std.process.pipeProcess(
             [_program] ~ _args,
             redirect,
             _env,
-            _config,
-            _workdir);
+            config,
+            _workdir));
         return res;
     }
 
@@ -938,20 +1102,12 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         import std.algorithm;
         import std.array;
 
-        if (!_gid.isNull && _gid.get != getgid) {
-            // Change rgid and egid if needed
+        const userSwitch = prepareUserSwitch(_uid, _gid, _username);
+        if (!userSwitch.isNull)
             errnoEnforce(
-                setregid(_gid.get, _gid.get) == 0,
-                "Cannot set real GID to %s before starting process: %s".format(
-                    _gid, this.toString));
-        }
-        if (!_uid.isNull && _uid.get != getuid) {
-            // Change ruid and euid if needed
-            errnoEnforce(
-                setreuid(_uid.get, _uid.get) == 0,
-                "Cannot set real UID to %s before starting process: %s".format(
-                    _uid, this.toString));
-        }
+                userSwitch.get.apply(),
+                "Cannot change user (uid: %s, gid: %s) before starting process: %s".format(
+                    _uid, _gid, this.toString));
 
         // Change working directory, when needed before executing the program
         if (_workdir)
@@ -978,9 +1134,9 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         string[] env_arr = env.byKeyValue.map!(
             (i) => "%s=%s".format(i.key, i.value)
         ).array;
-        enforce!ProcessException(
-            std.process.execvpe(_program, [_program] ~ _args, env_arr) != -1,
-            "Cannot exec program %s".format(this.toString));
+        if (std.process.execvpe(_program, [_program] ~ _args, env_arr) == -1)
+            throw new ProcessException(
+                "Cannot exec program %s".format(this.toString), this.copy());
     }
 }
 
@@ -998,9 +1154,8 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     process._env.should == ["MY_VAR": "42"];
     process._workdir.should == "/my/path";
     process.toString.should ==
-        "Program: %s, args: %s, env: %s, workdir: %s".format(
-            process._program, process._args.join(" "),
-            process._env, process._workdir);
+        "Program: my-program, args: --verbose --help, " ~
+        "env: [MY_VAR], workdir: /my/path";
 
     // Change some params of the process
     process.setWorkDir(Path("/some/other/path"));
@@ -1015,9 +1170,51 @@ private string maskValues(in string text, in string[] masked) @safe pure {
     process._env.should == ["MY_VAR": "42", "MY_VAR_2": "72"];
     process._workdir.should == "/some/other/path";
     process.toString.should ==
-        "Program: %s, args: %s, env: %s, workdir: %s".format(
-            process._program, process._args.join(" "),
-            process._env, process._workdir);
+        "Program: my-program, args: --verbose --help arg2 arg3, " ~
+        "env: [MY_VAR, MY_VAR_2], workdir: /some/other/path";
+}
+
+/// Get data about the failed process from the exception
+@safe unittest {
+    import unit_threaded.assertions;
+
+    static class CustomException : Exception {
+        mixin basicExceptionCtors;
+    }
+
+    auto process = Process("my-program")
+        .withArgs("--token", "s3cret")
+        .withSecretEnv("MY_TOKEN", "s3cret")
+        .inWorkDir("/my/path");
+    auto result = process.makeResult(42, "Bad token s3cret");
+
+    // Changes of the process after run do not affect the result
+    process.setEnv("MY_TOKEN", "other");
+    process.setArgs("other");
+
+    auto error = collectException!ProcessStatusException(
+        result.ensureOk("My message", true));
+    (error !is null).shouldBeTrue;
+    error.msg.should == "My message\nOutput: Bad token ***";
+    error.result.status.should == 42;
+    error.result.output.should == "Bad token s3cret";
+    error.result.maskedOutput.should == "Bad token ***";
+    error.process.program.should == "my-program";
+    error.process.args.should == ["--token", "s3cret"];
+    error.process.env.should == ["MY_TOKEN": "s3cret"];
+    error.process.workdir.should == "/my/path";
+
+    // The process cannot be started from the exception or result by accident,
+    // only via explicit copy.
+    static foreach(call; ["execute()", "spawn()", "pipe()"]) {
+        static assert(!__traits(compiles, mixin("error.process." ~ call)));
+        static assert(!__traits(compiles, mixin("result.process." ~ call)));
+        static assert(__traits(compiles, mixin("error.process.copy." ~ call)));
+    }
+
+    // Exception of custom type gets only the message
+    result.ensureOk!CustomException("My message")
+        .shouldThrowWithMessage!CustomException("My message");
 }
 
 /// Test simple execution of the script
@@ -1116,7 +1313,7 @@ private string maskValues(in string text, in string[] masked) @safe pure {
         "Error message\nOutput: %s".format("Test out: Hello World, the Void"));
     result.ensureOk(true, 42).shouldThrowWithMessage!ProcessException(
         "Program %s with args %s failed! Expected exit-code %s, got %s.\nOutput: %s".format(
-            result._program, result._args, 42, 0, "Test out: Hello World, the Void"));
+            result.process.program, result.process.args, 42, 0, "Test out: Hello World, the Void"));
 }
 
 /// Test simple execution of the script with user (use current user)
@@ -1181,7 +1378,7 @@ version(Posix) @safe unittest {
         .ensureOk(true)
         .output.strip;
 
-    Path(workdir).realPath.should == Path("~").realPath;
+    Path(workdir).realPath.should == Path(getCurrentUser().homeDir).realPath;
 }
 
 
@@ -1292,9 +1489,235 @@ version(Posix) @safe unittest {
     // Default message: both the args and the attached output are masked
     result.ensureOk(true, 42).shouldThrowWithMessage!ProcessException(
         "Program %s with args %s failed! Expected exit-code %s, got %s.\nOutput: %s".format(
-            result._program, ["***"], 42, 0, "Test out: ***, ***"));
+            result.process.program, ["***"], 42, 0, "Test out: ***, ***"));
 
     // Custom message: the attached output is masked
     result.ensureOk("Error message", true, 42).shouldThrowWithMessage!ProcessException(
         "Error message\nOutput: Test out: ***, ***");
+}
+
+
+/// Test execution with timeout, when process completes in time
+version(Posix) @safe unittest {
+    import core.time: seconds;
+
+    import unit_threaded.assertions;
+
+    // Both stdout and stderr are captured
+    auto result = Process("sh")
+        .withArgs("-c", "echo out; echo err >&2; exit 3")
+        .execute(timeout: 30.seconds);
+    result.status.should == 3;
+    result.output.should == "out\nerr\n";
+
+    // Output over the limit is dropped, and does not block the process
+    auto limited = Process("sh")
+        .withArgs("-c", "echo start; head -c 1000000 /dev/zero; exit 4")
+        .execute(timeout: 30.seconds, max_output: 5);
+    limited.status.should == 4;
+    limited.output.should == "start";
+
+    // Process that closes its output keeps running
+    auto silent = Process("sh")
+        .withArgs("-c", "exec >&- 2>&-; sleep 0.1; exit 5")
+        .execute(PollWaitStrategy());
+    silent.status.should == 5;
+}
+
+
+/// Test that process is killed on timeout
+version(Posix) @safe unittest {
+    import core.time: msecs, seconds;
+    import std.algorithm.searching: canFind;
+    import std.conv: to;
+    import std.string: split;
+
+    import unit_threaded.assertions;
+
+    auto runToTimeout(in string script, in size_t max_output=size_t.max) {
+        immutable start = MonoTime.currTime;
+        auto error = collectException!ProcessTimeoutException(
+            Process("sh")
+                .withArgs("-c", script)
+                .withMasked("s3cret")
+                .execute(timeout: 300.msecs, max_output: max_output));
+        (error !is null).shouldBeTrue;
+        (MonoTime.currTime - start < 5.seconds).shouldBeTrue;
+        return error;
+    }
+
+    // Background process keeps the output open after the main one is killed
+    auto error = runToTimeout("sleep 10 & echo $$ s3cret; wait");
+    immutable pid = error.output.split[0];
+    error.output.should == pid ~ " s3cret\n";
+    error.msg.canFind("Output: " ~ pid ~ " ***").shouldBeTrue;
+    error.msg.canFind("s3cret").shouldBeFalse;
+    error.maskedOutput.should == pid ~ " ***\n";
+    error.process.program.should == "sh";
+    isProcessRunning(pid.to!int).shouldBeFalse;
+
+    // Process that never stops writing
+    runToTimeout("exec yes", 4).output.should == "y\ny\n";
+
+    // Process that closed its output
+    runToTimeout("exec >&- 2>&-; exec sleep 10");
+}
+
+
+/// Test that process is killed when wait strategy throws
+version(Posix) @safe unittest {
+    import core.time: seconds;
+    import std.conv: to;
+    import std.string: strip;
+
+    import unit_threaded.assertions;
+
+    static struct InterruptedStrategy {
+        int* calls;
+
+        bool waitReadable(int fd, Duration timeout) @safe {
+            if (++*calls > 1)
+                throw new Exception("interrupted");
+            return PollWaitStrategy().waitReadable(fd, timeout);
+        }
+        void sleep(Duration duration) @safe {}
+    }
+
+    auto temp_root = createTempPath();
+    scope(exit) temp_root.remove();
+    auto pid_path = temp_root.join("pid");
+
+    auto calls = new int;
+    Process("sh")
+        .withArgs("-c", `echo $$ > "$0"; echo ready; exec sleep 10`, pid_path.toString)
+        .execute(InterruptedStrategy(calls), 30.seconds)
+        .shouldThrowWithMessage!Exception("interrupted");
+    isProcessRunning(pid_path.readFileText.strip.to!int).shouldBeFalse;
+}
+
+
+/// Test that pre-exec hooks of the config are called
+version(Posix) @safe unittest {
+    import unit_threaded.assertions;
+
+    std.process.Config config;
+    config.preExecDelegate = () => false;
+    Process("true").withConfig(config).execute
+        .shouldThrow!(std.process.ProcessException);
+}
+
+
+/// Test that process is not started when it is not possible to change user
+version(Posix) @safe unittest {
+    import unit_threaded.assertions;
+
+    if (geteuid() == 0)
+        return;
+
+    auto error = collectException!ProcessException(
+        Process("true").withUID(geteuid() + 1).execute);
+    (error !is null).shouldBeTrue;
+    error.process.program.should == "true";
+
+    // Other errors are reported as is
+    Process("some-missing-program").withUser(getCurrentUser().name).execute
+        .shouldThrow!(std.process.ProcessException);
+}
+
+
+/// Test change of the user. Requires root.
+version(Posix) @safe unittest {
+    import core.time: seconds;
+    import std.algorithm: sort;
+    import std.array: array;
+    import std.conv: to;
+    import std.string: split, strip;
+
+    import unit_threaded.assertions;
+
+    if (geteuid() != 0)
+        return;
+
+    auto idsOf(Process process) {
+        process.setArgs("-c", "id -u; id -g; id -G");
+        auto output = process.execute.ensureOk(true).output;
+        // Both ways to execute process have to change user
+        process.execute(timeout: 30.seconds).output.should == output;
+        auto ids = output.split;
+        return ids[0 .. 2] ~ ids[2 .. $].sort.array;
+    }
+
+    auto nobody = getSystemUser("nobody").get;
+    auto nobody_ids = [nobody.uid.to!string, nobody.gid.to!string]
+        ~ Process("id").withArgs("-G", nobody.name)
+            .execute.ensureOk(true).output.split.sort.array;
+    idsOf(Process("sh").withUser(nobody.name)).should == nobody_ids;
+    idsOf(Process("sh").withUID(nobody.uid).withGID(nobody.gid)).should == nobody_ids;
+
+    // User that does not exist
+    idsOf(Process("sh").withUID(54321).withGID(54322)).should == ["54321", "54322", "54322"];
+
+    // Only group is changed
+    idsOf(Process("sh").withGID(54322)).should == ["0", "54322", "54322"];
+
+    // Process of the current user keeps its groups
+    idsOf(Process("sh").withUser("root")).should == idsOf(Process("sh"));
+
+    // Hooks of the config are called too, before the change of the user
+    std.process.Config config;
+    config.preExecDelegate = () @trusted => setgid(54322) == 0 && geteuid() == 0;
+    idsOf(Process("sh").withConfig(config).withUID(54321))
+        .should == ["54321", "54322", "0", "54322"];
+    config.preExecDelegate = () => false;
+    Process("true").withConfig(config).withUser(nobody.name).execute
+        .shouldThrow!ProcessException;
+}
+
+
+/// Test execv
+version(Posix) unittest {
+    import core.sys.posix.sys.wait: waitpid;
+    import std.string: split;
+
+    import unit_threaded.assertions;
+
+    auto temp_root = createTempPath();
+    scope(exit) temp_root.remove();
+
+    // Replace a forked copy of the current process, and return words
+    // that script has written to the file "out" in its working directory.
+    string[] runExecv(Process process, in string script) {
+        process.setWorkDir(temp_root);
+        process.setArgs("-c", script);
+
+        immutable pid = fork();
+        errnoEnforce(pid >= 0, "Cannot fork");
+        if (pid == 0) {
+            // The child must never return to the test runner
+            try process.execv(); catch (Throwable) {}
+            _exit(127);
+        }
+        int status;
+        waitpid(pid, &status, 0).should == pid;
+        status.should == 0;
+        return temp_root.join("out").readFileText.split;
+    }
+
+    runExecv(
+        Process("sh").withEnv("MY_VAR", "42"),
+        `echo "$MY_VAR" "${PATH:+inherited}" > out`
+    ).should == ["42", "inherited"];
+
+    if (geteuid() == 0) {
+        // The user has no permission to create files in this directory,
+        // thus let it write to the file left by the previous run.
+        import std.conv: octal;
+        temp_root.join("out").setAttributes(octal!666);
+        temp_root.setAttributes(octal!755);
+
+        auto ids = runExecv(
+            Process("sh").withUID(54321).withGID(54322),
+            "(id -u; id -g; id -G) > out");
+        ids.should == ["54321", "54322", "54322"];
+    }
 }

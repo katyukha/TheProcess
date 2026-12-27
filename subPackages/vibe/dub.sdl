@@ -1,0 +1,17 @@
+name "vibe"
+description "vibe.d integration for theprocess: run processes without blocking other fibers"
+authors "Dmytro Katyukha"
+copyright "Copyright © 2023, Dmytro Katyukha"
+license "MPL-2.0"
+targetPath "./build/"
+targetType "library"
+
+dependency "theprocess" path="../.."
+dependency "vibe-core" version=">=2.9.0"
+
+configuration "library" {
+}
+
+configuration "unittest" {
+    dependency "unit-threaded:assertions" version="*"
+}

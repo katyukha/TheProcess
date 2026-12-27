@@ -77,6 +77,50 @@ auto exit_code = pid.wait();
 writefln("Process completed. Exit-code: %s", exit_code);
 ```
 
+Limit the time of execution (Posix only)
+
+```d
+import core.time: seconds;
+
+try {
+    auto result = Process("my-program")
+        .execute(timeout: 30.seconds)
+        .ensureOk;
+} catch (ProcessTimeoutException e) {
+    // The process was killed. Processes started by it are not killed.
+    writeln(e.msg);     // includes the collected output, with masked values replaced
+    writeln(e.output);  // the collected output as is
+}
+```
+
+By default `execute` blocks the current thread. To wait in a different way, pass a wait strategy:
+`.execute(ws: MyWaitStrategy(), timeout: 30.seconds)`.
+See the documentation of `isWaitStrategy` for the methods it has to provide.
+A strategy for vibe.d is provided by the `theprocess:vibe` subpackage, see below.
+
+Get data about the failed process from the exception
+
+```d
+try {
+    Process("my-program")
+        .withEnv("MY_VAR", "42")
+        .execute
+        .ensureOk(true);
+} catch (ProcessStatusException e) {
+    writeln(e.result.status);         // exit code
+    writeln(e.result.output);         // output as is
+    writeln(e.result.maskedOutput);   // output with masked values replaced by ***
+    writeln(e.process.program, e.process.args, e.process.env, e.process.workdir);
+}
+```
+
+`ProcessStatusException` and `ProcessTimeoutException` are derived from `ProcessException`, and
+`process` is available in all of them. It is read-only: to run the process again, use
+`e.process.copy.execute`. If you ask for your own type of exception, for example
+`ensureOk!MyException`, then it gets only the message.
+If the program cannot be started, for example because it is missing, then
+`std.process.ProcessException` is thrown, which is a different type without this data.
+
 Just few real examples from projects that use this lib:
 
 ```d
@@ -134,11 +178,30 @@ if (!detach)
 ```
 
 
+## Usage with vibe.d (Posix)
+
+Add the `theprocess:vibe` subpackage to dependencies, and pass `VibeWaitStrategy` to `execute`
+to let other fibers run while the current one waits for the process:
+
+```d
+import core.time: seconds;
+import theprocess;
+import theprocess.vibe;
+
+auto result = Process("my-program")
+    .execute(ws: VibeWaitStrategy(), timeout: 30.seconds)  // timeout is optional
+    .ensureOk;
+```
+
+If the task is interrupted while it waits, the process is killed.
+Only `execute` is supported: `wait` on the result of `spawn` or `pipe` blocks the thread.
+
+
 ## Keeping secrets out of logs
 
 `Process.toString` and the default message of `ensureStatus` / `ensureOk` contain the arguments
-(and `toString` the environment) of the process. If a password or token is passed to the process,
-mask it, and it will be replaced by `***` in every text this library renders:
+of the process. If a password or token is passed to the process, mask it, and it will be
+replaced by `***` in every text this library renders:
 
 ```d
 auto result = Process("git")
@@ -152,8 +215,22 @@ auto result = Process("git")
 
 Masked values are replaced in `toString`, in the messages of exceptions thrown by `Process`,
 in the default message of `ensureStatus` and in the output attached to its message.
-`ProcessResult.output` itself is not masked: mask it yourself if you log it.
+Data is not masked: `output` of `ProcessResult` and `ProcessTimeoutException`, and `args` and `env`
+of the process attached to an exception. Use `maskedOutput` and `process.toString` for logs.
 A message passed to `ensureStatus` explicitly is used as is.
+
+For environment variables, `toString` contains only their names: `env: [MY_TOKEN, MY_VAR]`.
+The same applies to the messages of exceptions, and to a process formatted with `%s`.
+To get the values too, for example for debugging, ask for them explicitly.
+Masked values are still replaced by `***`:
+
+```d
+auto process = Process("my-program")
+    .withEnv("MY_VAR", "42")
+    .withSecretEnv("MY_TOKEN", token);
+writeln(process.toString(showEnvValues: true));
+// The text contains: "MY_VAR":"42" and "MY_TOKEN":"***"
+```
 
 
 ## Running as a different user (Posix)
@@ -193,7 +270,12 @@ Process("my-program")
     .ensureOk;
 ```
 
-Note, that by default only UID and GID are changed: the environment of the process
+The process also gets the supplementary groups of that user, and not the groups of the caller.
+The current process itself is not changed, thus it is safe to start processes from several
+threads. If the user cannot be changed (usually this requires root), then `execute`, `spawn` and
+`pipe` throw `ProcessException`, and `execv` throws `ErrnoException`.
+
+Note, that by default the environment is not changed: the environment of the process
 still describes the caller, thus `HOME`, `USER` and `LOGNAME` are inherited as is.
 This matches what other process libraries do, but when privileges are dropped to a
 service user it usually means that everything writing to the home directory will try
@@ -213,6 +295,25 @@ if (isProcessRunning(pid.processID))
 ```
 
 Works on Posix (via `kill(pid, 0)`) and Windows (via `GetExitCodeProcess`).
+
+### Getting information about a running process
+
+```d
+import theprocess: getProcessInfo, getSystemUser;
+
+// Send a signal only if the process belongs to the expected user
+auto info = getProcessInfo(pid);
+if (!info.isNull && info.get.uid == getSystemUser("odoo").get.uid)
+    kill(pid, SIGTERM);
+```
+
+Works on Linux and macOS. The result contains `pid`, `uid` (effective) and `startTime` (accurate to
+about a second). It is null if there is no such process, or if it cannot be inspected: without root, this is
+the case for processes of other users on macOS, and on Linux if `/proc` is mounted with `hidepid`.
+
+The same UID does not prove that it is the same process: a PID may be reused after the process has exited.
+To notice it, check that `startTime` is not later than the time when the PID was saved (allow a couple of
+seconds), or compare `startTime` of two results.
 
 ### Resolving a program from PATH
 
